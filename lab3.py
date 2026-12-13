@@ -1,85 +1,120 @@
 import json
 import requests
 import pandas as pd
-import time
-import redis  # Новая библиотека
 from pymongo import MongoClient
-
-# --- НАСТРОЙКА REDIS ---
-# Подключаемся к локальному Redis (по умолчанию порт 6379)
-try:
-    r = redis.Redis(host='localhost', port=6379, db=0, decode_responses=True)
-    r.ping()  # Проверка соединения
-    print("Успешное подключение к Redis.")
-except redis.ConnectionError:
-    print("ОШИБКА: Не удалось подключиться к Redis. Убедитесь, что сервер запущен.")
-    exit()
 
 
 def download_and_clean_data():
-    # ... (код из ЛБ3 без изменений) ...
-    # (Я пропущу его здесь, чтобы не загромождать, он остается тем же)
-    pass
+    print("1. Скачивание данных...")
+    url = "https://raw.githubusercontent.com/RohanNagar/parksoftheworld/master/data/parks.json"
+
+    try:
+        response = requests.get(url)
+        response.raise_for_status()
+        raw_data = response.json()
+        print(f"   Успешно скачано {len(raw_data)} записей.")
+    except Exception as e:
+        print(f"   Ошибка при скачивании: {e}")
+        return None
+
+    print("2. Очистка данных...")
+    df = pd.DataFrame(raw_data)
+
+    # --- ПРОЦЕДУРЫ ОЧИСТКИ ---
+    df = df.dropna(subset=['name', 'country'])
+    df = df.drop_duplicates(subset=['name', 'country'])
+
+    if 'established' in df.columns:
+        df['established'] = pd.to_numeric(df['established'], errors='coerce').fillna(0).astype(int)
+    else:
+        df['established'] = 0
+
+    cleaned_data = df.to_dict(orient="records")
+
+    with open("parks_cleaned.json", "w", encoding="utf-8") as f:
+        json.dump(cleaned_data, f, ensure_ascii=False, indent=2)
+
+    print(f"   После очистки осталось {len(cleaned_data)} записей.")
+    return cleaned_data
 
 
 def load_to_mongodb(data):
-    # ... (код из ЛБ3 без изменений) ...
-    pass
+    if not data:
+        print("Нет данных для загрузки.")
+        return None
+
+    print("3. Подключение к MongoDB и загрузка...")
+    try:
+        client = MongoClient("mongodb://localhost:27017/")
+        db = client["lab3_db"]
+        collection = db["national_parks"]
+
+        collection.delete_many({})
+        result = collection.insert_many(data)
+        print(f"   Успешно загружено {len(result.inserted_ids)} документов.")
+        return collection  # Возвращаем коллекцию для запросов
+    except Exception as e:
+        print(f"   Ошибка при работе с MongoDB: {e}")
+        return None
 
 
-# --- НОВАЯ ФУНКЦИЯ ДЛЯ КЭШИРОВАНИЯ ---
-def get_region_stats_cached(collection):
-    cache_key = "region_stats_cache"  # Уникальный ключ для нашего запроса
+def run_queries(collection):
+    print("\n" + "=" * 50)
+    print("4. ВЫПОЛНЕНИЕ ЗАПРОСОВ (MQL)")
+    print("=" * 50)
 
-    # 1. Проверяем, есть ли данные в кэше
-    start_time = time.time()
-    cached_result = r.get(cache_key)
+    # --- ПРОСТЫЕ ЗАПРОСЫ ---
 
-    if cached_result:
-        # Данные есть в кэше! Возвращаем их
-        end_time = time.time()
-        print(f"\n[КЭШ] Данные получены из Redis за {end_time - start_time:.6f} сек.")
-        return json.loads(cached_result)
+    print("\n[1] Выборка парков по стране (США):")
+    # Ищем по полю country. Проекция (второй аргумент) оставляет только name и country.
+    query1 = collection.find({"country": "United States"}, {"name": 1, "country": 1, "_id": 0}).limit(5)
+    for doc in query1:
+        print(f"   - {doc.get('name')} ({doc.get('country')})")
 
-    # 2. Данных в кэше нет. Идем в MongoDB (Сложный запрос)
-    print("\n[БД] Данных в кэше нет. Выполняем сложный запрос в MongoDB...")
-    start_time = time.time()
+    print("\n[2] Фильтрация по году (основанные до 1950):")
+    query2 = collection.find({"established": {"$lt": 1950}}, {"name": 1, "established": 1, "_id": 0}).limit(5)
+    for doc in query2:
+        print(f"   - {doc.get('name')} (Год: {doc.get('established')})")
 
+    print("\n[3] Поиск по названию (парки со словом 'Lake'):")
+    # $regex - регулярное выражение, $options: 'i' - игнорировать регистр
+    query3 = collection.find({"name": {"$regex": "Lake", "$options": "i"}}, {"name": 1, "country": 1, "_id": 0}).limit(
+        5)
+    for doc in query3:
+        print(f"   - {doc.get('name')} ({doc.get('country')})")
+
+    # --- РАСШИРЕННЫЕ ЗАПРОСЫ ---
+
+    print("\n[4] Статистика по регионам (Странам):")
+    # В этом датасете роль региона выполняет страна (country).
+    # Агрегация: группируем по country, считаем количество.
     pipeline = [
         {"$group": {
             "_id": "$country",
             "total_parks": {"$sum": 1}
         }},
-        {"$sort": {"total_parks": -1}},
-        {"$limit": 10}
+        {"$sort": {"total_parks": -1}},  # Сортировка по убыванию
+        {"$limit": 5}  # Берем топ-5 стран для наглядности
     ]
-    result = list(collection.aggregate(pipeline))
+    query4 = collection.aggregate(pipeline)
+    for doc in query4:
+        print(f"   - {doc['_id']}: {doc['total_parks']} парков")
 
-    end_time = time.time()
-    db_time = end_time - start_time
-    print(f"[БД] Запрос в MongoDB выполнен за {db_time:.6f} сек.")
+    print("\n[5] Топ-5 самых старых парков (основанных после 1800):")
+    # (Так как поля площади area в этом датасете может не быть, берем топ по году)
+    # Сортируем по году основания по возрастанию (самые старые)
+    query5 = collection.find(
+        {"established": {"$gt": 1800}},
+        {"name": 1, "country": 1, "established": 1, "_id": 0}
+    ).sort("established", 1).limit(5)
 
-    # 3. Сохраняем результат в Redis (кэшируем) на 60 секунд
-    # Используем setex (set with expiry), чтобы кэш не забивался навсегда
-    r.setex(cache_key, 60, json.dumps(result))
-    print("[КЭШ] Результат сохранен в Redis.")
-
-    return result
+    for doc in query5:
+        print(f"   - {doc.get('name')} ({doc.get('country')}), год: {doc.get('established')}")
 
 
 if __name__ == "__main__":
-    # (Предполагаем, что данные уже загружены в MongoDB из ЛБ3)
-    client = MongoClient("mongodb://localhost:27017/")
-    db = client["lab3_db"]
-    collection = db["national_parks"]
-
-    print("\n--- ПЕРВЫЙ ЗАПРОС (Кэш пустой) ---")
-    stats1 = get_region_stats_cached(collection)
-    # Выведем первые 3 строки для наглядности
-    for item in stats1[:3]:
-        print(f"   {item['_id']}: {item['total_parks']} парков")
-
-    print("\n--- ВТОРОЙ ЗАПРОС (Должен взяться из кэша) ---")
-    stats2 = get_region_stats_cached(collection)
-    for item in stats2[:3]:
-        print(f"   {item['_id']}: {item['total_parks']} парков")
+    cleaned_data = download_and_clean_data()
+    if cleaned_data:
+        collection = load_to_mongodb(cleaned_data)
+        if collection is not None:
+            run_queries(collection)
